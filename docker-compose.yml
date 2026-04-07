@@ -1,0 +1,16 @@
+services:
+  memory-postgres:
+    image: ankane/pgvector:latest
+    container_name: agentic-memory-postgres
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5436:5432"
+    environment:
+      POSTGRES_DB: agentic_memory
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - agentic_memory_pgdata:/var/lib/postgresql/data
+
+volumes:
+  agentic_memory_pgdata:
