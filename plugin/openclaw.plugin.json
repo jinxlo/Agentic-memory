@@ -3,7 +3,7 @@
   "kind": "context-engine",
   "name": "Scoped Memory",
   "description": "Per-session and per-group semantic memory for OpenClaw using pgvector.",
-  "version": "0.1.0",
+  "version": "2.0.0",
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
@@ -13,7 +13,10 @@
       "topK": { "type": "integer", "minimum": 1, "maximum": 50 },
       "includeMemories": { "type": "boolean" },
       "maxContextChars": { "type": "integer", "minimum": 256, "maximum": 40000 },
-      "recentMessageWindow": { "type": "integer", "minimum": 4, "maximum": 200 }
+      "recentMessageWindow": { "type": "integer", "minimum": 4, "maximum": 200 },
+      "pruneEveryTurns": { "type": "integer", "minimum": 1, "maximum": 1000 },
+      "assembleTimeoutMs": { "type": "integer", "minimum": 1000, "maximum": 120000 },
+      "afterTurnTimeoutMs": { "type": "integer", "minimum": 1000, "maximum": 600000 }
     }
   },
   "uiHints": {
@@ -22,6 +25,9 @@
     "topK": { "label": "Top K Matches" },
     "includeMemories": { "label": "Include Curated Memories" },
     "maxContextChars": { "label": "Max Context Chars" },
-    "recentMessageWindow": { "label": "Recent Message Window" }
+    "recentMessageWindow": { "label": "Recent Message Window" },
+    "pruneEveryTurns": { "label": "Prune Every Turns" },
+    "assembleTimeoutMs": { "label": "Assemble Timeout (ms)" },
+    "afterTurnTimeoutMs": { "label": "After Turn Timeout (ms)" }
   }
 }

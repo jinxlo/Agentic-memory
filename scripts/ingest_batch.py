@@ -14,6 +14,7 @@ from src.chunking import chunk_text
 from src.config import load_settings
 from src.db import MemoryDB
 from src.embeddings import EmbeddingClient
+from src.enrichment import extract_structured_memories
 
 
 def _stringify_content(content: Any) -> str:
@@ -131,8 +132,32 @@ def main() -> None:
             rows = []
             for chunk_idx, part in enumerate(parts):
                 rows.append((part, chunk_idx, embedder.embed(part), meta))
-            db.replace_document_chunks(conn, doc_id, rows)
-            total_chunks += len(rows)
+            inserted, skipped = db.replace_document_chunks(
+                conn,
+                args.scope,
+                doc_id,
+                rows,
+                duplicate_threshold=settings.duplicate_similarity_threshold,
+            )
+            total_chunks += inserted
+            meta["skipped_duplicate_chunks"] = skipped
+
+            for candidate in extract_structured_memories(msg["text"]):
+                candidate_meta = {
+                    **meta,
+                    "from_document_id": doc_id,
+                    "kind": candidate["kind"],
+                }
+                db.upsert_memory(
+                    conn,
+                    memory_scope=args.scope,
+                    kind=str(candidate["kind"]),
+                    content=str(candidate["content"]),
+                    embedding=embedder.embed(str(candidate["content"])),
+                    importance=max(float(candidate["importance"]), 0.8),
+                    metadata=candidate_meta,
+                    duplicate_threshold=settings.duplicate_similarity_threshold,
+                )
         conn.commit()
 
     print(f"Ingested messages={len(normalized)} chunks={total_chunks}")

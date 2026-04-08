@@ -1,427 +1,502 @@
-# Agentic Memory for OpenClaw
+# OpenClaw Memory System v2.0.0
 
-Agentic Memory is a local-first semantic memory system for OpenClaw.
+Agentic Memory is a local-first, scope-isolated, adaptive memory subsystem for OpenClaw.
 
-It was built to solve a practical problem: normal chat context is finite, long sessions get compacted, and important details can be lost or buried. This project adds a durable, scoped memory layer so OpenClaw can preserve useful continuity across long conversations without leaking context between unrelated sessions.
+It keeps OpenClaw's normal conversational behavior intact while attaching a stronger long-term memory layer that can:
 
-It combines:
+- remember relevant prior context by semantic similarity,
+- extract durable structured memories from conversation turns,
+- reinforce useful memory over time,
+- decay stale memory naturally,
+- prune low-value noise safely into an archive,
+- preserve pinned knowledge regardless of recency,
+- stay isolated by session or group scope,
+- avoid the transcript and tool-ordering failures that previously destabilized the runtime.
 
-- PostgreSQL for durable storage
-- `pgvector` for semantic similarity search
-- local embeddings via `fastembed` by default
-- a custom OpenClaw `context-engine` plugin for runtime integration
-- ingestion, retrieval, and curation scripts for standalone usage
+This release is the hardened `2.0.0` architecture.
 
-## Why This Exists
+## What Changed In v2.0.0
 
-OpenClaw already has a strong runtime model, but long-running agent sessions still face common memory problems:
+Version `2.0.0` is not just a retrieval tweak. It changes the memory system from a basic pgvector lookup into an adaptive memory pipeline.
 
-- the active context window is limited
-- compaction may summarize away exact details that matter later
-- different sessions and groups need strict isolation
-- retrieval quality suffers if raw tool noise gets mixed with actual conversation
+Major additions:
 
-This project was made to address those problems directly.
+- compaction metadata repair and transcript hardening,
+- structured memory extraction for `fact`, `decision`, `preference`, and `todo`,
+- weighted retrieval scoring with semantic similarity, recency decay, importance, and access frequency,
+- duplicate suppression at both chunk and memory levels,
+- retrieval event tracking,
+- post-response feedback reinforcement,
+- pinning support,
+- archive-based pruning,
+- runtime hardening for lower latency and better gateway stability,
+- regression and integration tests for the critical failure paths.
 
-The design goals were:
+## Design Goals
 
-1. Keep memory local and inspectable
-2. Preserve strict scope isolation between sessions and groups
-3. Retrieve relevant past context before answering
-4. Persist new information after each turn automatically
-5. Survive OpenClaw compaction without losing critical identifiers or session facts
-6. Remain simple enough to install, audit, and extend
+The system is built around five requirements:
 
-## What It Does
+1. `Isolation`
+Each conversation gets its own `memory_scope`, so memory does not bleed between unrelated sessions, groups, or direct messages.
 
-When wired into OpenClaw, this system changes the runtime flow in a few important ways:
+2. `Durability`
+Memory is persisted in PostgreSQL with `pgvector`, not kept only in transient prompt state.
 
-1. Before the model answers, it retrieves relevant semantic memory for the current scope
-2. It injects that memory into the prompt as additional context
-3. After the turn finishes, it ingests the new user and assistant messages into Postgres
-4. During compaction, it delegates to OpenClaw's compaction runtime and repairs bad summaries when needed
+3. `Adaptation`
+Useful memory gets stronger when it helps. Stale or unused memory loses weight over time.
 
-The result is a memory layer that behaves like durable scoped recall rather than a fragile prompt-only buffer.
+4. `Operational Safety`
+The plugin must not break OpenClaw's normal tool calling, compaction, or gateway responsiveness.
 
-## Key Features
-
-- Scoped semantic memory per session or group
-- Local embeddings by default
-- Postgres + `pgvector` storage
-- Prompt-time semantic retrieval
-- Automatic post-turn ingestion
-- Optional curated long-term memory layer
-- Compaction-safe session continuity
-- Retrieval reranking to reduce noisy tool-result pollution
-
-## What "Scoped" Means
-
-Memory is partitioned by `memory_scope`.
-
-In the OpenClaw plugin, the scope defaults to:
-
-- `sessionKey` if available
-- otherwise `sessionId`
-
-That means:
-
-- one direct chat does not leak into another
-- one group chat does not leak into another
-- test sessions remain isolated from production sessions
-- reusing the same session key preserves continuity for that exact session
-
-Examples:
-
-- `agent:main:test-memory-rpc-16`
-- `telegram:dm:7054066445`
-- `telegram:group:-1001234567890`
-- `telegram:group:-1001234567890:session-2026-04-07`
-
-## Repository Structure
-
-```text
-Agentic-memory/
-├── .env.example
-├── .gitignore
-├── docker-compose.yml
-├── README.md
-├── requirements.txt
-├── plugin/
-│   ├── index.js
-│   ├── openclaw.plugin.json
-│   └── package.json
-├── scripts/
-│   ├── context_for_agent.py
-│   ├── curate.py
-│   ├── ingest.py
-│   ├── ingest_batch.py
-│   ├── ingest_turn.py
-│   ├── init_db.py
-│   └── retrieve.py
-├── sql/
-│   └── schema.sql
-└── src/
-    ├── __init__.py
-    ├── chunking.py
-    ├── config.py
-    ├── db.py
-    ├── embeddings.py
-    ├── retrieval.py
-    └── scope.py
-```
+5. `Minimal Architectural Disruption`
+The memory layer attaches to OpenClaw's existing context-engine lifecycle rather than replacing the rest of the runtime.
 
 ## High-Level Architecture
 
-There are two major parts:
+There are four main runtime layers:
 
-1. The Python memory backend
-2. The OpenClaw plugin bridge
+1. `Storage`
+PostgreSQL stores documents, chunks, curated memories, retrieval events, and archived chunks.
 
-### 1. Python Memory Backend
+2. `Embedding + Retrieval`
+Python scripts create embeddings, perform nearest-neighbor lookup with `pgvector`, rerank results, and build a context block for OpenClaw.
 
-This handles:
+3. `Adaptive Memory Logic`
+Structured extraction, dedupe, scoring, reinforcement, pinning, and pruning live in the Python memory layer.
 
-- chunking text
-- generating embeddings
-- writing and reading Postgres records
-- retrieving and reranking candidates
-- curating optional durable memories
+4. `OpenClaw Integration`
+The plugin under `plugin/` injects memory before answer generation, ingests new turns after response generation, and hardens compaction behavior.
 
-### 2. OpenClaw Plugin Bridge
+## End-To-End Flow
 
-The plugin in `plugin/index.js` integrates the backend into OpenClaw's lifecycle using a custom `context-engine`.
+For a normal OpenClaw turn, the flow is:
 
-It implements:
+1. OpenClaw receives a user message.
+2. The `scoped-memory` context engine resolves a `memory_scope` from `sessionKey` or `sessionId`.
+3. `assemble()` calls `scripts/context_for_agent.py`.
+4. The memory layer embeds the user query.
+5. Relevant chunks and curated memories are retrieved from PostgreSQL.
+6. Results are reranked using adaptive scoring.
+7. A bounded `MEMORY_CONTEXT_START ... MEMORY_CONTEXT_END` block is added to the system prompt.
+8. OpenClaw answers normally.
+9. `afterTurn()` queues background post-turn processing.
+10. `scripts/after_turn.py` runs ingestion, feedback reinforcement, and optional prune work without blocking the gateway event loop.
 
-- `assemble()`
-- `afterTurn()`
-- `compact()`
+## Why The Runtime Hardening Matters
 
-This is the correct integration point because OpenClaw awaits those lifecycle hooks at the right times.
+Two concrete runtime failures were fixed in this release.
 
-## Runtime Flow
+### 1. Tool-call transcript breakage
 
-### Before Answering: `assemble()`
+The plugin previously truncated recent messages with a raw tail slice. That could keep a `toolResult` message while dropping the earlier assistant `toolCall` message it depended on.
 
-`assemble()` runs before the model is prompted.
+That mismatch is what produces errors like:
 
-It does the following:
+`400 No tool call found for function call output with call_id ...`
 
-1. determines the current scope from `sessionKey` or `sessionId`
-2. keeps only a bounded recent message window to avoid excessive prompt growth
-3. extracts the latest user query
-4. calls `scripts/context_for_agent.py`
-5. injects the resulting memory block into the prompt as `systemPromptAddition`
+The plugin now preserves complete tool-call/result groups when trimming the recent message window.
 
-This is what gives the model relevant historical context from the same scope before it responds.
+### 2. Gateway latency / handshake instability
 
-### After Answering: `afterTurn()`
+The original plugin used synchronous Python subprocess execution in critical lifecycle hooks.
 
-`afterTurn()` runs after the model turn finishes.
+That can block the Node.js event loop long enough to contribute to gateway handshake and responsiveness failures.
 
-It does the following:
+The plugin now:
 
-1. computes which transcript messages are new for this turn
-2. serializes those messages to JSON
-3. calls `scripts/ingest_batch.py`
-4. stores cleaned user and assistant text into Postgres
+- uses async subprocess execution,
+- keeps `assemble()` awaited but non-blocking,
+- pushes post-turn ingestion/reinforcement/pruning into a per-scope background queue,
+- serializes background work per scope so turns do not trample each other.
 
-This is what makes memory durable over time.
-
-### During Compaction: `compact()`
-
-`compact()` delegates to OpenClaw's own compaction runtime and then repairs failure modes that showed up in real testing.
-
-It does the following:
-
-1. reads the pre-compaction transcript
-2. calls OpenClaw's internal compaction runtime
-3. if the generated summary is empty or noisy, rewrites the persisted compaction summary
-4. if compaction is canceled for a short session but real conversation exists, appends a fallback compaction entry
-
-This is important because compaction can otherwise lose exact identifiers or produce unusable summaries.
+The result is closer to stock OpenClaw runtime behavior, but with the extended memory system attached.
 
 ## Data Model
 
-The storage schema lives in `sql/schema.sql`.
+The schema lives in `sql/schema.sql`.
 
 ### `documents`
 
-Source records and their metadata.
+Source records for ingested content.
 
-Columns:
+Key fields:
 
 - `memory_scope`
 - `source`
 - `title`
 - `metadata`
-
-The unique key is:
-
-- `(memory_scope, source, title)`
-
-This allows idempotent upserts for the same logical document inside a scope.
+- `created_at`
+- `updated_at`
 
 ### `chunks`
 
-Chunked text fragments derived from documents.
+Chunked semantic retrieval units derived from documents.
 
-Columns:
+Key fields:
 
 - `document_id`
 - `content`
 - `chunk_index`
 - `embedding`
 - `metadata`
-
-These are the main semantic retrieval units.
+- `importance`
+- `access_count`
+- `last_accessed`
+- `pinned`
+- `created_at`
 
 ### `memories`
 
-Optional curated long-term memory entries.
+Curated structured memory entries.
 
-Supported kinds:
+Supported `kind` values:
 
 - `fact`
 - `decision`
 - `preference`
 - `todo`
 
-These can be retrieved alongside chunk results for more stable long-term recall.
+Key fields:
 
-## Embedding Strategy
+- `memory_scope`
+- `kind`
+- `content`
+- `embedding`
+- `importance`
+- `access_count`
+- `metadata`
+- `pinned`
+- `last_accessed_at`
+- `created_at`
+- `updated_at`
 
-By default, embeddings are generated locally with:
+### `retrieval_events`
 
-- `fastembed`
-- model: `BAAI/bge-small-en-v1.5`
+Tracks what memory was shown to the model for a given query.
 
-This keeps the system local-first and easy to run without an external embedding API.
+This is the backbone for reinforcement.
 
-Ollama is also supported if preferred.
+Key fields:
 
-Configured via `.env`:
+- `memory_scope`
+- `session_id`
+- `session_key`
+- `query`
+- `chunk_ids`
+- `memory_ids`
+- `metadata`
+- `created_at`
+- `evaluated_at`
+- `was_helpful`
 
-```dotenv
-EMBEDDING_PROVIDER=fastembed
-FASTEMBED_MODEL=BAAI/bge-small-en-v1.5
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_EMBED_MODEL=nomic-embed-text
-EMBEDDING_DIM=384
+### `archived_chunks`
+
+Pruned chunk history is archived instead of deleted outright.
+
+This keeps pruning reversible and auditable.
+
+## Scope Isolation
+
+The system is scope-aware by design.
+
+Example scopes:
+
+- `telegram:dm:7054066445`
+- `telegram:group:-1001234567890`
+- `telegram:group:-1001234567890:session-2026-04-08`
+- `agent:main:telegram:group:-5180118754`
+
+Every retrieval and write operation is filtered by `memory_scope`.
+
+That means:
+
+- one group chat does not learn another group's history,
+- one test session does not contaminate production memory,
+- direct-message preferences can stay separate from shared spaces.
+
+## Retrieval Model
+
+The retrieval layer does more than plain cosine distance.
+
+### Candidate Generation
+
+The memory system first pulls a candidate set from `pgvector` using semantic similarity.
+
+### Adaptive Reranking
+
+Candidates are rescored with these weighted components:
+
+- semantic similarity: `0.6`
+- recency score: `0.2`
+- adjusted importance: `0.1`
+- access frequency: `0.1`
+
+Additional rules:
+
+- pinned entries get a bonus and bypass normal decay pressure,
+- noisy tool-like content is penalized,
+- tool-result style chunks are deprioritized compared to real user or assistant knowledge.
+
+### Recency Decay
+
+Recency uses exponential decay:
+
+`exp(-lambda * age_days)`
+
+Configured by:
+
+- `RETRIEVAL_DECAY_LAMBDA`
+
+### Access Frequency
+
+Access count is normalized logarithmically so repeatedly useful memories stay relevant without exploding in score.
+
+### Debug Visibility
+
+`scripts/retrieve.py --debug` prints the full score breakdown per result.
+
+## Structured Memory Extraction
+
+The system extracts a small number of stable memory candidates from each ingested message.
+
+Current extraction targets:
+
+- decisions,
+- preferences,
+- facts.
+
+This logic lives in `src/enrichment.py`.
+
+Examples it is intended to catch:
+
+- `We decided to use provider beta.`
+- `Luis prefers Friday deployments.`
+- `The release code is beta-77.`
+
+Structured memories are embedded and upserted into `memories` with strong default importance.
+
+## Duplicate Suppression
+
+Noise control is handled in two places.
+
+### Chunk-Level Dedupe
+
+Before inserting a chunk, the system checks whether a semantically similar chunk already exists in the same scope.
+
+Configured by:
+
+- `DUPLICATE_SIMILARITY_THRESHOLD`
+
+### Memory-Level Dedupe
+
+Curated memories only dedupe within the same `kind`.
+
+That matters because a preference and a decision can be semantically similar but should not be merged together.
+
+## Feedback Loop
+
+The feedback loop is what makes the memory system adaptive instead of static.
+
+### Step 1. Retrieval event recording
+
+When `context_for_agent.py` is asked to `--record-event`, it stores the query and the IDs of the chunks and memories shown to the model.
+
+### Step 2. Post-turn evaluation
+
+After the model answers, `reinforce_feedback.py` evaluates the latest pending retrieval event for that scope and session.
+
+### Step 3. Reinforcement
+
+If the response looks helpful:
+
+- `importance += 0.1`
+- `access_count += 1`
+- `last_accessed` or `last_accessed_at` is updated
+
+If the response looks unhelpful:
+
+- `importance -= 0.05`
+
+The event is then marked evaluated.
+
+This is intentionally heuristic and lightweight. It is designed to be safe, local, and fast enough to run every turn.
+
+## Pinning
+
+Pinning is for knowledge that must remain available even if recency and access patterns would otherwise push it down.
+
+Supported targets:
+
+- chunks
+- memories
+
+Command:
+
+```bash
+python3 scripts/pin.py --kind memory --id 123 --value true
 ```
 
-## Retrieval Strategy
+Pinned items:
 
-Semantic retrieval alone is often not enough for good conversational memory quality.
+- are always considered for retrieval,
+- get a scoring bonus,
+- are not treated like disposable low-value memory.
 
-This project improves retrieval in two ways:
+## Pruning And Archiving
 
-1. overfetches candidates from pgvector
-2. reranks results using semantic score, lexical overlap, and noise penalties
+Low-value memory should disappear gradually instead of growing forever.
 
-Noise penalties reduce the chance that these dominate the result set:
+The prune path moves stale chunks into `archived_chunks` rather than destroying them.
 
-- tool-call heavy content
-- tool-result-like content
-- non-conversational transcript noise
-- compaction status artifacts
+Current archive criteria:
 
-This was added because raw vector search can surface technically similar but practically useless chunks.
+- not pinned,
+- importance below threshold,
+- zero access count,
+- older than configured age.
 
-## Transcript Cleaning Strategy
+Configured by:
 
-Conversation transcripts often contain wrappers that are useful for runtime bookkeeping but bad for memory quality.
+- `PRUNE_AGE_DAYS`
+- `PRUNE_IMPORTANCE_THRESHOLD`
 
-The ingestion path removes or ignores:
+Command:
 
-- `Sender (untrusted metadata)` wrappers
-- `[[reply_to_current]]` and similar markers
-- `System: [...] Compacted ...` prefixes
-- tool-only payloads
-- `toolResult` content
-- compaction status messages like `⚙️ Compacted`
+```bash
+python3 scripts/prune.py --scope "agent:main:telegram:group:-5180118754" --json
+```
 
-This keeps memory focused on actual conversation semantics instead of transport artifacts.
+## OpenClaw Plugin Integration
 
-## Compaction Design
+Plugin files:
 
-Compaction was one of the main reasons this project had to exist in this form.
+- `plugin/index.js`
+- `plugin/openclaw.plugin.json`
 
-During development, several real issues showed up:
+OpenClaw slot wiring:
 
-- short sessions could be canceled during compaction
-- OpenClaw could emit summaries that claimed the conversation was empty when it was not
-- summaries could preserve tool-call or metadata noise instead of the actual conversation
+- plugin id: `scoped-memory`
+- slot: `plugins.slots.contextEngine = "scoped-memory"`
 
-The plugin now handles those cases by:
+### `assemble()`
 
-- detecting empty summaries
-- detecting noisy summaries
-- rebuilding a cleaner summary from pre-compaction transcript entries
-- writing a fallback `compaction` entry when delegated compaction cancels despite real conversation content
+Responsibilities:
 
-That means compaction continuity is now much more reliable.
+- preserve a bounded recent transcript,
+- preserve complete tool-call/result chains,
+- retrieve scoped memory context,
+- inject the memory block into `systemPromptAddition`.
+
+### `afterTurn()`
+
+Responsibilities:
+
+- queue asynchronous post-turn work,
+- ingest the new messages,
+- run reinforcement,
+- periodically trigger prune.
+
+### `compact()`
+
+Responsibilities:
+
+- delegate to OpenClaw's runtime compaction,
+- normalize `firstKeptEntryId` so it always references a real message entry,
+- repair broken summaries when compaction output is unusable,
+- append a fallback compaction record when the runtime refuses to compact a valid session.
+
+## Project Layout
+
+```text
+agentic-memory/
+├── plugin/
+│   ├── index.js
+│   ├── openclaw.plugin.json
+│   └── tests/compaction-metadata.test.mjs
+├── scripts/
+│   ├── after_turn.py
+│   ├── context_for_agent.py
+│   ├── curate.py
+│   ├── ingest.py
+│   ├── ingest_batch.py
+│   ├── ingest_turn.py
+│   ├── init_db.py
+│   ├── pin.py
+│   ├── prune.py
+│   ├── reinforce_feedback.py
+│   ├── retrieve.py
+│   └── test_all.sh
+├── sql/
+│   └── schema.sql
+├── src/
+│   ├── chunking.py
+│   ├── config.py
+│   ├── db.py
+│   ├── embeddings.py
+│   ├── enrichment.py
+│   ├── retrieval.py
+│   └── scope.py
+└── tests/
+    ├── test_memory_integration.py
+    └── test_retrieval_and_enrichment.py
+```
+
+## Requirements
+
+- PostgreSQL 14+
+- `pgvector`
+- Python 3.10+
+- Node.js for the OpenClaw plugin side
+
+Default embeddings use local `fastembed` with `BAAI/bge-small-en-v1.5`.
 
 ## Installation
 
-## 1. Clone the repository
+### 1. Install Python dependencies
 
 ```bash
-git clone https://github.com/jinxlo/Agentic-memory.git
-cd Agentic-memory
+python3 -m pip install -r requirements.txt --break-system-packages
 ```
 
-## 2. Install Python dependencies
+### 2. Configure environment
 
-```bash
-python3 -m pip install -r requirements.txt
-```
-
-If your environment requires it, use a virtualenv.
-
-## 3. Start Postgres + pgvector
-
-```bash
-docker compose up -d
-```
-
-The included `docker-compose.yml` exposes Postgres on `127.0.0.1:5436`.
-
-## 4. Create `.env`
+Copy the template:
 
 ```bash
 cp .env.example .env
 ```
 
-Recommended config when using the included Docker Compose service:
+Important variables:
 
-```dotenv
-MEMORY_DB_DSN=postgresql://postgres:postgres@127.0.0.1:5436/agentic_memory
-EMBEDDING_PROVIDER=fastembed
-FASTEMBED_MODEL=BAAI/bge-small-en-v1.5
-OLLAMA_BASE_URL=http://127.0.0.1:11434
-OLLAMA_EMBED_MODEL=nomic-embed-text
-EMBEDDING_DIM=384
-CHUNK_SIZE=1200
-CHUNK_OVERLAP=200
-DEFAULT_TOP_K=10
-```
+- `MEMORY_DB_DSN`
+- `EMBEDDING_PROVIDER`
+- `FASTEMBED_MODEL`
+- `OLLAMA_BASE_URL`
+- `OLLAMA_EMBED_MODEL`
+- `EMBEDDING_DIM`
+- `CHUNK_SIZE`
+- `CHUNK_OVERLAP`
+- `DEFAULT_TOP_K`
+- `RETRIEVAL_DECAY_LAMBDA`
+- `DUPLICATE_SIMILARITY_THRESHOLD`
+- `PRUNE_AGE_DAYS`
+- `PRUNE_IMPORTANCE_THRESHOLD`
 
-## 5. Initialize the database
+### 3. Initialize the database
 
 ```bash
 python3 scripts/init_db.py
 ```
 
-## OpenClaw Plugin Setup
+## Core Commands
 
-This project ships with an OpenClaw context-engine plugin in `plugin/`.
-
-To enable it, point your OpenClaw config at the plugin and select it in the `contextEngine` slot.
-
-Example `openclaw.json` snippet:
-
-```json
-{
-  "plugins": {
-    "slots": {
-      "contextEngine": "scoped-memory"
-    },
-    "entries": {
-      "scoped-memory": {
-        "path": "/absolute/path/to/Agentic-memory/plugin",
-        "config": {
-          "memoryRoot": "/absolute/path/to/Agentic-memory",
-          "pythonBin": "python3",
-          "topK": 8,
-          "includeMemories": true,
-          "maxContextChars": 12000,
-          "recentMessageWindow": 20
-        }
-      }
-    }
-  },
-  "agents": {
-    "defaults": {
-      "compaction": {
-        "recentTurnsPreserve": 0
-      }
-    }
-  }
-}
-```
-
-### Plugin Config Fields
-
-- `memoryRoot`: repository root used to locate scripts and `.env`
-- `pythonBin`: Python interpreter to run the scripts
-- `topK`: retrieval result count passed into memory context building
-- `includeMemories`: whether curated memories should be retrieved too
-- `maxContextChars`: hard cap for injected context length
-- `recentMessageWindow`: number of recent transcript messages left in the active prompt window
-
-## Standalone Usage
-
-### Ingest a single file
+### Ingest a file
 
 ```bash
-python3 scripts/ingest.py \
-  --scope "telegram:dm:7054066445" \
-  --source notes \
-  --title "Project Notes" \
-  --file ./samples/notes.txt
+python3 scripts/ingest.py --scope "telegram:dm:7054066445" --source notes --title "Project Notes" --file ./samples/notes.txt
 ```
 
-### Ingest a directory
-
-```bash
-python3 scripts/ingest.py \
-  --scope "telegram:group:-1001234567890" \
-  --source docs \
-  --dir ./samples
-```
-
-### Ingest one chat turn
+### Ingest a live conversation turn
 
 ```bash
 python3 scripts/ingest_turn.py \
@@ -432,125 +507,127 @@ python3 scripts/ingest_turn.py \
   --text "We tried approach A and it failed with timeout."
 ```
 
-### Retrieve semantic memory
+### Retrieve memory
 
 ```bash
-python3 scripts/retrieve.py \
-  --scope "telegram:dm:7054066445" \
-  --query "what did we decide about the embedding model?" \
-  --top-k 10
+python3 scripts/retrieve.py --scope "telegram:dm:7054066445" --query "what did we decide about the embedding model?" --include-memories --debug
 ```
 
-### Retrieve with curated memories
+### Build OpenClaw context manually
 
 ```bash
-python3 scripts/retrieve.py \
-  --scope "telegram:dm:7054066445" \
-  --query "what does Luis prefer for deployment" \
-  --include-memories
+python3 scripts/context_for_agent.py --scope "agent:main:test" --query "what should I remember?" --include-memories --json
 ```
 
-### Build a prompt memory block
+### Pin a memory
 
 ```bash
-python3 scripts/context_for_agent.py \
-  --scope "telegram:group:-100123:session-a" \
-  --query "<incoming user message>" \
-  --include-memories
+python3 scripts/pin.py --kind memory --id 123 --value true
 ```
 
-### Curate long-term memories
+### Prune stale chunks
 
 ```bash
-python3 scripts/curate.py \
-  --scope "telegram:dm:7054066445" \
-  --source notes \
-  --limit 200
+python3 scripts/prune.py --scope "agent:main:test" --json
 ```
 
-## How to Think About the System
+## Testing
 
-This is not a single monolithic "AI memory" blob.
+There are three test layers in `2.0.0`.
 
-It is a pipeline:
+### 1. Python unit tests
 
-1. conversation happens
-2. relevant text is cleaned and chunked
-3. chunks are embedded locally
-4. embeddings are stored in Postgres
-5. later user queries are embedded too
-6. nearest chunks are retrieved and reranked
-7. the best scoped context is injected into the prompt
+These cover scoring, structured extraction, and pure memory logic.
 
-That separation is intentional. It makes the system inspectable, debuggable, and replaceable.
+### 2. Python integration tests
 
-## What Was Tested
+These cover real DB-backed flows, including:
 
-The working implementation was validated in real OpenClaw sessions with fresh scopes.
+- post-turn ingestion,
+- retrieval event reinforcement,
+- dedupe,
+- pinning,
+- prune archiving.
 
-Verified behaviors:
+### 3. Plugin regression tests
 
-- per-session scope isolation
-- post-turn ingestion
-- semantic retrieval on fresh scopes
-- clean memory context injection
-- short-session compaction
-- compaction fallback when default compaction cancels
-- compaction summary rewrite when default summaries are noisy or empty
-- post-compaction recall of exact identifiers
+These cover the OpenClaw integration layer, including:
 
-Examples used in testing included exact marker recall after compaction, such as:
+- compaction metadata repair,
+- tool-call/result window preservation,
+- per-scope after-turn queue serialization.
 
-- `amber-kite-902`
-- `copper-moon-418`
-- `cedar-star-512`
+Run the full suite:
 
-## Limitations
+```bash
+./scripts/test_all.sh
+```
 
-- this repo does not bundle OpenClaw itself
-- it assumes an OpenClaw build that supports custom context-engine plugins
-- it does not yet include a packaged test suite in the repository
-- retrieval quality is intentionally simple and pragmatic, not a full learned reranker
-- there is no license file yet
+Run Python tests only:
 
-## Suggested Next Improvements
+```bash
+python3 -m unittest discover -s tests -v
+```
 
-- add automated tests for retrieval, sanitization, and compaction fallback behavior
-- add a migration strategy for schema evolution
-- add support for configurable rerank weights
-- add a packaged install command or Makefile
-- add support for additional embedding providers
+Run plugin tests only:
+
+```bash
+npm --prefix plugin test
+```
+
+## Verified Behaviors In This Release
+
+The current implementation has been validated for all of the following:
+
+- broken compaction metadata is repaired,
+- fallback compaction entries always reference valid message IDs,
+- recent message trimming preserves tool-call/result pairs,
+- retrieval scoring reranks by relevance instead of pure vector distance,
+- duplicate transcript chunks are skipped,
+- structured decisions, preferences, and facts are extracted,
+- retrieval events are recorded,
+- helpful responses reinforce retrieved memory,
+- pinned memories remain retrievable on unrelated queries,
+- stale low-value chunks are archived out of the active store,
+- gateway startup and live status recover cleanly after config/service repair.
 
 ## Troubleshooting
 
-### No memory results appear
+### Gateway or CLI says config is invalid
 
-- confirm `.env` points to the correct database
-- confirm `python3 scripts/init_db.py` was run successfully
-- confirm the same scope is being used for ingest and retrieve
+Run:
 
-### OpenClaw is not using the plugin
+```bash
+openclaw doctor --fix --non-interactive --yes
+```
 
-- confirm `plugins.slots.contextEngine` is set to `scoped-memory`
-- confirm the plugin path points to `plugin/`
-- confirm `memoryRoot` points to the repository root
+### Retrieval works but memory feels noisy
 
-### Results look noisy
+Tune:
 
-- check whether the scope contains older chunks created before the current sanitization rules
-- re-ingest or use a fresh scope for clean data
+- `DUPLICATE_SIMILARITY_THRESHOLD`
+- `RETRIEVAL_DECAY_LAMBDA`
+- `PRUNE_IMPORTANCE_THRESHOLD`
 
-### Docker Postgres connection fails
+### Memory context is too large
 
-- confirm the Compose stack is running
-- confirm `.env` uses port `5436` when using the bundled container
+Reduce:
 
-## Security Notes
+- plugin `topK`
+- plugin `maxContextChars`
+- plugin `recentMessageWindow`
 
-- keep `.env` out of version control
-- do not commit secrets or private DSNs
-- memory stays local unless you deliberately expose the database
+### Post-turn work feels too aggressive
 
-## License
+Tune plugin config:
 
-No license file has been added yet. Add one before distributing the project under a chosen open source license.
+- `pruneEveryTurns`
+- `assembleTimeoutMs`
+- `afterTurnTimeoutMs`
+
+## Notes
+
+- The plugin is designed to preserve OpenClaw's normal conversation behavior first, then enrich it with memory.
+- Archived chunks are intentionally retained for auditability.
+- The current feedback loop is heuristic, fast, and local. It is intentionally simpler than a full external evaluator pipeline.
+- The system is local-first by default. No external vector DB is required.

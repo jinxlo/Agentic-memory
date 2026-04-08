@@ -51,10 +51,16 @@ def main() -> None:
         for idx, part in enumerate(parts):
             vec = embedder.embed(part)
             rows.append((part, idx, vec, meta))
-        db.replace_document_chunks(conn, doc_id, rows)
+        inserted, skipped = db.replace_document_chunks(
+            conn,
+            args.scope,
+            doc_id,
+            rows,
+            duplicate_threshold=settings.duplicate_similarity_threshold,
+        )
         conn.commit()
 
-    print(f"Ingested turn doc_id={doc_id} chunks={len(rows)}")
+    print(f"Ingested turn doc_id={doc_id} chunks={inserted} skipped_duplicates={skipped}")
 
 
 if __name__ == "__main__":

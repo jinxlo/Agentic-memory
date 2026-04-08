@@ -44,9 +44,15 @@ def _ingest_one(
         for idx, part in enumerate(parts):
             vec = embedder.embed(part)
             rows.append((part, idx, vec, {"len": len(part), **metadata}))
-        db.replace_document_chunks(conn, document_id, rows)
+        inserted, _skipped = db.replace_document_chunks(
+            conn,
+            memory_scope,
+            document_id,
+            rows,
+            duplicate_threshold=settings.duplicate_similarity_threshold,
+        )
         conn.commit()
-    return document_id, len(parts)
+    return document_id, inserted
 
 
 def main() -> None:
