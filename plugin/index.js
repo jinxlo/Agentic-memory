@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -42,6 +42,21 @@ function getRecentMessageWindow(api) {
   return Number.isInteger(cfg.recentMessageWindow) && cfg.recentMessageWindow > 0 ? cfg.recentMessageWindow : 20;
 }
 
+function getPruneEveryTurns(api) {
+  const cfg = getPluginConfig(api);
+  return Number.isInteger(cfg.pruneEveryTurns) && cfg.pruneEveryTurns > 0 ? cfg.pruneEveryTurns : 50;
+}
+
+function getAssembleTimeoutMs(api) {
+  const cfg = getPluginConfig(api);
+  return Number.isInteger(cfg.assembleTimeoutMs) && cfg.assembleTimeoutMs > 0 ? cfg.assembleTimeoutMs : 15000;
+}
+
+function getAfterTurnTimeoutMs(api) {
+  const cfg = getPluginConfig(api);
+  return Number.isInteger(cfg.afterTurnTimeoutMs) && cfg.afterTurnTimeoutMs > 0 ? cfg.afterTurnTimeoutMs : 180000;
+}
+
 function scopeFor(params) {
   return String(params.sessionKey || params.sessionId || "").trim();
 }
@@ -79,16 +94,126 @@ function extractLatestUserQuery(messages) {
   return "";
 }
 
+function getToolCallIds(message) {
+  const content = message?.content;
+  if (!Array.isArray(content)) return [];
+  return content
+    .filter((item) => item && typeof item === "object" && item.type === "toolCall" && item.id)
+    .map((item) => String(item.id));
+}
+
+function trimRecentMessages(messages, recentWindow) {
+  if (!Array.isArray(messages) || messages.length <= recentWindow) return messages;
+
+  let start = Math.max(0, messages.length - recentWindow);
+  const missingToolCallIds = new Set();
+
+  for (let i = start; i < messages.length; i += 1) {
+    const message = messages[i];
+    if (message?.role === "toolResult" && message.toolCallId) {
+      missingToolCallIds.add(String(message.toolCallId));
+    }
+    for (const toolCallId of getToolCallIds(message)) {
+      missingToolCallIds.delete(toolCallId);
+    }
+  }
+
+  while (start > 0 && missingToolCallIds.size > 0) {
+    start -= 1;
+    const message = messages[start];
+    if (message?.role === "toolResult" && message.toolCallId) {
+      missingToolCallIds.add(String(message.toolCallId));
+    }
+    for (const toolCallId of getToolCallIds(message)) {
+      missingToolCallIds.delete(toolCallId);
+    }
+  }
+
+  return messages.slice(start);
+}
+
+function formatError(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function runPython(api, args, opts = {}) {
   const memoryRoot = getMemoryRoot(api);
   const pythonBin = getPythonBin(api);
-  return execFileSync(pythonBin, args, {
-    cwd: memoryRoot,
-    encoding: "utf8",
-    stdio: [opts.stdin ? "pipe" : "ignore", "pipe", "pipe"],
-    input: opts.stdin,
-    timeout: opts.timeoutMs ?? 30000
+  return new Promise((resolve, reject) => {
+    const child = spawn(pythonBin, args, {
+      cwd: memoryRoot,
+      env: process.env,
+      stdio: ["pipe", "pipe", "pipe"]
+    });
+
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timeoutMs = opts.timeoutMs ?? 30000;
+    const timeout = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.kill("SIGKILL");
+      reject(new Error(`python command timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      reject(error);
+    });
+    child.on("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      if (code === 0) {
+        resolve(stdout);
+        return;
+      }
+      const detail = stderr.trim() || stdout.trim() || `signal=${signal ?? "none"}`;
+      reject(new Error(`python exited with code ${code ?? "null"}: ${detail}`));
+    });
+
+    if (opts.stdin) child.stdin.end(opts.stdin);
+    else child.stdin.end();
   });
+}
+
+function createAfterTurnQueue(api, deps = {}) {
+  const runPythonImpl = deps.runPython ?? runPython;
+  const logger = deps.logger ?? console;
+  const queues = new Map();
+
+  return function enqueue(scope, args, payload) {
+    const previous = queues.get(scope) ?? Promise.resolve();
+    const work = previous
+      .catch(() => {})
+      .then(async () => {
+        try {
+          await runPythonImpl(api, args, {
+            stdin: payload,
+            timeoutMs: getAfterTurnTimeoutMs(api)
+          });
+        } catch (error) {
+          logger.warn("[scoped-memory] afterTurn worker failed:", formatError(error));
+        }
+      });
+
+    const tracked = work.finally(() => {
+      if (queues.get(scope) === tracked) queues.delete(scope);
+    });
+    queues.set(scope, tracked);
+    return tracked;
+  };
 }
 
 function resolveOpenClawDistDir() {
@@ -139,6 +264,34 @@ function readTranscriptEntries(sessionFile) {
       }
     })
     .filter(Boolean);
+}
+
+function findEntryIndexById(entries, id) {
+  if (!Array.isArray(entries) || !id) return -1;
+  return entries.findIndex((entry) => String(entry?.id || "").trim() === String(id).trim());
+}
+
+function findNextMessageEntryId(entries, startIndex = 0) {
+  if (!Array.isArray(entries)) return "";
+  for (let i = Math.max(0, startIndex); i < entries.length; i += 1) {
+    const entry = entries[i];
+    if (entry?.type === "message" && entry?.id) return String(entry.id).trim();
+  }
+  return "";
+}
+
+function normalizeFirstKeptEntryId(entries, preferredId) {
+  if (!Array.isArray(entries) || entries.length === 0) return "";
+  const preferredIndex = findEntryIndexById(entries, preferredId);
+  if (preferredIndex >= 0) {
+    const preferredEntry = entries[preferredIndex];
+    if (preferredEntry?.type === "message" && preferredEntry?.id) {
+      return String(preferredEntry.id).trim();
+    }
+    const nextMessageId = findNextMessageEntryId(entries, preferredIndex + 1);
+    if (nextMessageId) return nextMessageId;
+  }
+  return findNextMessageEntryId(entries, 0);
 }
 
 function extractEntryMessageText(entry) {
@@ -255,34 +408,35 @@ function buildFallbackCompactionSummary(entries) {
   ].join("\n");
 }
 
-function rewriteLastCompactionSummary(sessionFile, summary) {
-  if (!sessionFile || !summary || !fs.existsSync(sessionFile)) return false;
+function updateLastCompactionEntry(sessionFile, updater) {
+  if (!sessionFile || typeof updater !== "function" || !fs.existsSync(sessionFile)) return null;
   const raw = fs.readFileSync(sessionFile, "utf8");
   const lines = raw.split("\n");
-  let updated = false;
+  let updatedEntry = null;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
     const line = lines[i]?.trim();
     if (!line) continue;
     try {
       const entry = JSON.parse(line);
       if (entry?.type !== "compaction") continue;
-      entry.summary = summary;
-      lines[i] = JSON.stringify(entry);
-      updated = true;
+      const updated = updater(entry);
+      if (!updated || typeof updated !== "object") return null;
+      updatedEntry = updated;
+      lines[i] = JSON.stringify(updatedEntry);
       break;
     } catch {
       continue;
     }
   }
-  if (!updated) return false;
+  if (!updatedEntry) return null;
   fs.writeFileSync(sessionFile, `${lines.filter((line) => line !== undefined).join("\n").replace(/\n+$/u, "")}\n`, "utf8");
-  return true;
+  return updatedEntry;
 }
 
 function appendFallbackCompactionEntry(sessionFile, entries, summary) {
   if (!sessionFile || !summary || !fs.existsSync(sessionFile) || entries.length === 0) return null;
   const lastEntry = entries[entries.length - 1];
-  const firstKeptEntryId = String(lastEntry?.id || entries[0]?.id || "").trim();
+  const firstKeptEntryId = normalizeFirstKeptEntryId(entries, lastEntry?.id || entries[0]?.id || "");
   if (!firstKeptEntryId) return null;
   const compactionEntry = {
     type: "compaction",
@@ -302,19 +456,37 @@ function appendFallbackCompactionEntry(sessionFile, entries, summary) {
   return compactionEntry;
 }
 
-export default function register(api) {
-  api.registerContextEngine("scoped-memory", () => ({
+function repairLastCompactionEntry(sessionFile, entries, options = {}) {
+  const summary = typeof options.summary === "string" && options.summary.trim() ? options.summary : undefined;
+  const firstKeptEntryId = normalizeFirstKeptEntryId(entries, options.firstKeptEntryId);
+  if (!summary && !firstKeptEntryId) return null;
+  return updateLastCompactionEntry(sessionFile, (entry) => {
+    const nextEntry = { ...entry };
+    if (summary) nextEntry.summary = summary;
+    if (firstKeptEntryId) nextEntry.firstKeptEntryId = firstKeptEntryId;
+    return nextEntry;
+  });
+}
+
+export function createScopedMemoryEngine(api, deps = {}) {
+  let turnsSincePrune = 0;
+  const runPythonImpl = deps.runPython ?? runPython;
+  const importCompactRuntimeImpl = deps.importCompactRuntime ?? importCompactRuntime;
+  const readTranscriptEntriesImpl = deps.readTranscriptEntries ?? readTranscriptEntries;
+  const enqueueAfterTurn = deps.enqueueAfterTurn ?? createAfterTurnQueue(api, deps);
+
+  return {
     info: {
       id: "scoped-memory",
       name: "Scoped Memory",
-      version: "0.1.0",
+      version: "2.0.0",
       ownsCompaction: true
     },
 
     async assemble(params) {
       const scope = scopeFor(params);
       const recentWindow = getRecentMessageWindow(api);
-      const assembledMessages = Array.isArray(params.messages) && params.messages.length > recentWindow ? params.messages.slice(-recentWindow) : params.messages;
+      const assembledMessages = trimRecentMessages(params.messages, recentWindow);
       if (!scope) return { messages: assembledMessages, estimatedTokens: 0 };
 
       const query = extractLatestUserQuery(params.messages);
@@ -322,19 +494,36 @@ export default function register(api) {
 
       try {
         const script = path.join(getMemoryRoot(api), "scripts", "context_for_agent.py");
-        const args = [script, "--scope", scope, "--query", query, "--top-k", String(getTopK(api))];
+        const args = [
+          script,
+          "--scope",
+          scope,
+          "--query",
+          query,
+          "--top-k",
+          String(getTopK(api)),
+          "--json",
+          "--record-event",
+          "--session-id",
+          String(params.sessionId || ""),
+          "--session-key",
+          String(params.sessionKey || "")
+        ];
         if (getIncludeMemories(api)) args.push("--include-memories");
-        const stdout = runPython(api, args, { timeoutMs: 20000 }).trim();
+        const stdout = (await runPythonImpl(api, args, { timeoutMs: getAssembleTimeoutMs(api) })).trim();
         if (!stdout) return { messages: assembledMessages, estimatedTokens: 0 };
+        const payload = JSON.parse(stdout);
         const maxChars = getMaxContextChars(api);
-        const context = stdout.length > maxChars ? stdout.slice(0, maxChars) : stdout;
+        const contextText = typeof payload.context === "string" ? payload.context : "";
+        const context = contextText.length > maxChars ? contextText.slice(0, maxChars) : contextText;
+        if (!context) return { messages: assembledMessages, estimatedTokens: 0 };
         return {
           messages: assembledMessages,
           estimatedTokens: 0,
           systemPromptAddition: context
         };
       } catch (error) {
-        console.warn("[scoped-memory] assemble failed:", error instanceof Error ? error.message : String(error));
+        console.warn("[scoped-memory] assemble failed:", formatError(error));
         return { messages: assembledMessages, estimatedTokens: 0 };
       }
     },
@@ -347,22 +536,32 @@ export default function register(api) {
       if (newMessages.length === 0) return;
 
       try {
-        const script = path.join(getMemoryRoot(api), "scripts", "ingest_batch.py");
+        turnsSincePrune += 1;
+        const script = path.join(getMemoryRoot(api), "scripts", "after_turn.py");
         const payload = JSON.stringify({ messages: newMessages });
-        runPython(
-          api,
-          [script, "--scope", scope, "--session-id", String(params.sessionId || ""), "--session-key", String(params.sessionKey || "")],
-          { stdin: payload, timeoutMs: 120000 }
-        );
+        const args = [
+          script,
+          "--scope",
+          scope,
+          "--session-id",
+          String(params.sessionId || ""),
+          "--session-key",
+          String(params.sessionKey || "")
+        ];
+        if (turnsSincePrune >= getPruneEveryTurns(api)) {
+          args.push("--prune");
+          turnsSincePrune = 0;
+        }
+        enqueueAfterTurn(scope, args, payload);
       } catch (error) {
-        console.warn("[scoped-memory] afterTurn failed:", error instanceof Error ? error.message : String(error));
+        console.warn("[scoped-memory] afterTurn failed:", formatError(error));
       }
     },
 
     async compact(params) {
       try {
-        const preCompactionEntries = readTranscriptEntries(params.sessionFile);
-        const mod = await importCompactRuntime();
+        const preCompactionEntries = readTranscriptEntriesImpl(params.sessionFile);
+        const mod = await importCompactRuntimeImpl();
         if (typeof mod.compactEmbeddedPiSessionDirect !== "function") {
           throw new Error("compact runtime did not export compactEmbeddedPiSessionDirect");
         }
@@ -379,12 +578,28 @@ export default function register(api) {
           force: params.force,
           workspaceDir: runtimeContext.workspaceDir ?? process.cwd()
         });
+        const normalizedFirstKeptEntryId = normalizeFirstKeptEntryId(preCompactionEntries, result?.result?.firstKeptEntryId);
         if (result?.ok && result?.compacted && summaryNeedsRewrite(result?.result?.summary)) {
           const fallbackSummary = buildFallbackCompactionSummary(preCompactionEntries);
-          if (fallbackSummary && rewriteLastCompactionSummary(params.sessionFile, fallbackSummary)) {
+          const repaired = repairLastCompactionEntry(params.sessionFile, preCompactionEntries, {
+            summary: fallbackSummary,
+            firstKeptEntryId: normalizedFirstKeptEntryId
+          });
+          if (repaired) {
             result.result = {
               ...(result.result ?? {}),
-              summary: fallbackSummary
+              summary: repaired.summary,
+              firstKeptEntryId: repaired.firstKeptEntryId
+            };
+          }
+        } else if (result?.ok && result?.compacted && normalizedFirstKeptEntryId && normalizedFirstKeptEntryId !== result?.result?.firstKeptEntryId) {
+          const repaired = repairLastCompactionEntry(params.sessionFile, preCompactionEntries, {
+            firstKeptEntryId: normalizedFirstKeptEntryId
+          });
+          if (repaired) {
+            result.result = {
+              ...(result.result ?? {}),
+              firstKeptEntryId: repaired.firstKeptEntryId
             };
           }
         }
@@ -407,9 +622,23 @@ export default function register(api) {
         }
         return result;
       } catch (error) {
-        console.warn("[scoped-memory] compact failed:", error instanceof Error ? error.message : String(error));
-        return { ok: false, compacted: false, reason: error instanceof Error ? error.message : String(error) };
+        console.warn("[scoped-memory] compact failed:", formatError(error));
+        return { ok: false, compacted: false, reason: formatError(error) };
       }
     }
-  }));
+  };
+}
+
+export const __test = {
+  normalizeFirstKeptEntryId,
+  appendFallbackCompactionEntry,
+  repairLastCompactionEntry,
+  readTranscriptEntries,
+  trimRecentMessages,
+  createAfterTurnQueue,
+  createScopedMemoryEngine
+};
+
+export default function register(api) {
+  api.registerContextEngine("scoped-memory", () => createScopedMemoryEngine(api));
 }

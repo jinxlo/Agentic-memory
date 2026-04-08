@@ -11,21 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.config import load_settings
 from src.db import MemoryDB
 from src.embeddings import EmbeddingClient
-
-
-RULES: List[Tuple[str, str, float]] = [
-    (r"\bwe decided\b|\bdecision\b|\bfinal choice\b", "decision", 0.85),
-    (r"\bprefer\b|\bpreference\b|\busually use\b", "preference", 0.80),
-    (r"\btodo\b|\bnext step\b|\bneed to\b", "todo", 0.70),
-]
-
-
-def classify(text: str) -> Tuple[str, float]:
-    lower = text.lower()
-    for pattern, kind, importance in RULES:
-        if re.search(pattern, lower):
-            return kind, importance
-    return "fact", 0.60
+from src.enrichment import classify_memory
 
 
 def main() -> None:
@@ -53,7 +39,7 @@ def main() -> None:
             if len(text) < args.min_len:
                 continue
 
-            kind, importance = classify(text)
+            kind, importance = classify_memory(text)
 
             with conn.cursor() as cur:
                 cur.execute(
@@ -69,7 +55,7 @@ def main() -> None:
                 continue
 
             vec = embedder.embed(text)
-            db.add_memory(
+            db.upsert_memory(
                 conn,
                 memory_scope=args.scope,
                 kind=kind,
@@ -77,6 +63,7 @@ def main() -> None:
                 embedding=vec,
                 importance=importance,
                 metadata={"from_chunk_id": row["id"], "source": row["source"], "title": row["title"]},
+                duplicate_threshold=settings.duplicate_similarity_threshold,
             )
             created += 1
 

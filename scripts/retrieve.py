@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.config import load_settings
 from src.db import MemoryDB
 from src.embeddings import EmbeddingClient
-from src.retrieval import candidate_limit, rerank_chunks
+from src.retrieval import candidate_limit, rerank_chunks, rerank_memories
 
 
 def main() -> None:
@@ -21,6 +21,7 @@ def main() -> None:
     parser.add_argument("--source", help="Optional source filter")
     parser.add_argument("--include-memories", action="store_true", help="Also search curated memories")
     parser.add_argument("--json", action="store_true", help="Emit JSON")
+    parser.add_argument("--debug", action="store_true", help="Emit per-result scoring details")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -36,11 +37,12 @@ def main() -> None:
     qvec = embedder.embed(args.query)
     with db.connect() as conn:
         chunks = db.retrieve_chunks(conn, args.scope, qvec, candidate_limit(top_k), source=args.source)
-        chunks = rerank_chunks(args.query, chunks, top_k)
+        chunks = rerank_chunks(args.query, chunks, top_k, decay_lambda=settings.retrieval_decay_lambda)
 
         memories = []
         if args.include_memories:
             memories = db.retrieve_memories(conn, args.scope, qvec, max(3, top_k // 2))
+            memories = rerank_memories(memories, max(3, top_k // 2), decay_lambda=settings.retrieval_decay_lambda)
             if memories:
                 with conn.cursor() as cur:
                     cur.execute(
@@ -57,7 +59,7 @@ def main() -> None:
     }
 
     if args.json:
-        print(json.dumps(payload, ensure_ascii=True, indent=2))
+        print(json.dumps(payload, ensure_ascii=True, indent=2, default=str))
         return
 
     print(f"Scope: {args.scope}")
@@ -66,11 +68,17 @@ def main() -> None:
     for i, c in enumerate(chunks, start=1):
         print(f"{i}. [{c['source']}/{c['title']}] score={c['score']:.4f}")
         print(f"   {c['content'][:260]}")
+        if args.debug:
+            dbg = c["debug"]
+            print(f"   semantic={dbg['semantic_similarity']:.4f} recency={dbg['recency_score']:.4f} importance={dbg['importance']:.4f} access={dbg['access_frequency']:.4f} age_days={dbg['age_days']:.2f} pinned={bool(c.get('pinned'))}")
 
     if memories:
         print("\nCurated memories:")
         for i, m in enumerate(memories, start=1):
             print(f"{i}. ({m['kind']}, importance={m['importance']:.2f}) {m['content'][:260]}")
+            if args.debug:
+                dbg = m["debug"]
+                print(f"   semantic={dbg['semantic_similarity']:.4f} recency={dbg['recency_score']:.4f} importance={dbg['importance']:.4f} access={dbg['access_frequency']:.4f} age_days={dbg['age_days']:.2f} pinned={bool(m.get('pinned'))}")
 
 
 if __name__ == "__main__":
